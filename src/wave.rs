@@ -360,6 +360,17 @@ fn is_m32(device: &str) -> bool {
     matches!(device, "atmega32" | "atmega32a")
 }
 
+/// GPIO ports as (PINx, DDRx, PORTx) I/O addresses.
+pub fn gpio_ports(device: &str) -> &'static [(u32, u32, u32)] {
+    if is_m32(device) {
+        &[(0x19, 0x1A, 0x1B), (0x16, 0x17, 0x18), (0x13, 0x14, 0x15), (0x10, 0x11, 0x12)]
+    } else if device == "atmega328p" {
+        &[(0x03, 0x04, 0x05), (0x06, 0x07, 0x08), (0x09, 0x0A, 0x0B)]
+    } else {
+        &[]
+    }
+}
+
 pub fn wave_hw(device: &str) -> &'static [WaveHw] {
     if is_m32(device) {
         &M32
@@ -511,6 +522,29 @@ impl AvrVm {
         }
         if let Some(ch) = t.ch[0] {
             self.wave[i].top_ocra = self.rd16(ch.ocr_l, ch.ocr_h);
+        }
+    }
+
+    /// After a write to DDRx or PORTx: output pins read back their PORT level
+    /// on PINx, as on the part (input pins keep the level applied from
+    /// outside), and an output compare pin connected to its timer keeps the
+    /// timer's level.
+    pub(crate) fn gpio_sync(&mut self, io_addr: u32) {
+        let Some(&(pin, ddr, port)) = gpio_ports(&self.device)
+            .iter()
+            .find(|&&(_, d, p)| io_addr == d || io_addr == p)
+        else {
+            return;
+        };
+        let dirs = self.io_read_raw(ddr);
+        let v = (self.io_read_raw(pin) & !dirs) | (self.io_read_raw(port) & dirs);
+        self.io_write_raw(pin, v);
+        for i in 0..self.wave_hw.len() {
+            for c in 0..self.wave_hw[i].ch.len() {
+                if self.wave_hw[i].ch[c].map_or(false, |ch| ch.oc.pin == pin) {
+                    self.wave_drive_pin(i, c);
+                }
+            }
         }
     }
 
@@ -1061,6 +1095,33 @@ mod tests {
             }
         }
         h
+    }
+
+    #[test]
+    fn output_pins_read_back_their_port_level() {
+        for (dev, pin, ddr, port) in [("atmega32", 0x10, 0x11, 0x12), ("atmega328p", 0x09, 0x0A, 0x0B)] {
+            let mut v = vm(dev);
+            v.io[pin as usize] = 0x01; // bit 0 driven high from outside (input)
+            io(&mut v, ddr, 0x40); // bit 6 output
+            io(&mut v, port, 0x40);
+            assert_eq!(v.io[pin as usize], 0x41, "{dev}: output high, input kept");
+            io(&mut v, port, 0x00);
+            assert_eq!(v.io[pin as usize], 0x01, "{dev}: output low");
+            io(&mut v, port, 0x40);
+            io(&mut v, ddr, 0x00); // back to input: PIN keeps the outside level
+            assert_eq!(v.io[pin as usize] & 0x01, 0x01, "{dev}: input untouched");
+        }
+    }
+
+    #[test]
+    fn port_write_keeps_a_connected_oc_pin() {
+        let mut v = vm("atmega32");
+        io(&mut v, 0x11, 1 << 7); // DDRD: OC2 output
+        io(&mut v, 0x23, 0xFF); // OCR2 = TOP: constantly high
+        io(&mut v, 0x25, 0x69); // fast PWM, COM21, CS20
+        high_count(&mut v, 0x10, 7, 256);
+        io(&mut v, 0x12, 0x00); // PORTD write while OC2 drives PD7
+        assert_eq!(high_count(&mut v, 0x10, 7, 256), 256);
     }
 
     #[test]

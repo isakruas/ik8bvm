@@ -822,6 +822,7 @@ impl AvrVm {
         self.io_write_raw(io_addr, v);
         if !self.wave_hw.is_empty() {
             self.wave_io_write(io_addr, old, v);
+            self.gpio_sync(io_addr);
         }
 
         if let Some(ee) = ee {
