@@ -17,6 +17,9 @@ use std::collections::{HashSet, VecDeque};
 use crate::devices::AvrCoreClass;
 use crate::hw;
 
+#[path = "wave.rs"]
+pub mod wave;
+
 // Timer0 register I/O addresses (atmega328p), used by the unit tests below; the
 // runtime timer model takes addresses from `hw::timers` per device.
 #[cfg(test)]
@@ -180,6 +183,9 @@ pub struct AvrVm {
     // TWI master decode state (classic AVR), advanced by TWCR/TWDR writes.
     twi_expect_addr: bool,
     twi_twdr_written: bool,
+    // Classic TWI: a START has been issued and not yet ended by a STOP (so the
+    // next START is a repeated START, status 0x10).
+    twi_bus_owned: bool,
     // Cached data-register I/O addresses (io-space) for the active device, so
     // capture costs a couple of comparisons rather than a table scan per write.
     uart_data_io: Option<u32>,
@@ -199,6 +205,22 @@ pub struct AvrVm {
     /// Pin-change interrupt groups and the previous masked snapshot of each.
     pc_ints: Vec<hw::PcIntGroup>,
     pcint_prev: Vec<u8>,
+    /// Full timer models (waveform modes, OC pins, capture, external clock)
+    /// for the parts `wave::wave_hw` lists; their timers are not in `timers`.
+    wave_hw: Vec<wave::WaveHw>,
+    wave: Vec<wave::WaveState>,
+    acomp: Option<wave::AcompHw>,
+    aco_prev: u8,
+    /// Analog comparator inputs AIN0/AIN1 in ADC units (0..1023).
+    pub ain: [u16; 2],
+    int2: Option<wave::Int2Hw>,
+    int2_prev: u8,
+    wdt_hw: Option<wave::WdtHw>,
+    wdt: wave::WdtState,
+    /// CPU clock, used to time the watchdog (its own oscillator). Default 8 MHz.
+    pub cpu_hz: u32,
+    /// Number of watchdog resets since the VM was created.
+    pub watchdog_resets: u32,
 }
 
 impl AvrVm {
@@ -218,7 +240,12 @@ impl AvrVm {
         } else {
             sram_start.saturating_sub(0x20)
         };
-        let timers = hw::timers(&device);
+        let wave_hw: Vec<wave::WaveHw> = wave::wave_hw(&device).to_vec();
+        let timers = if wave_hw.is_empty() { hw::timers(&device) } else { Vec::new() };
+        let wave_n = wave_hw.len();
+        let acomp = wave::acomp_hw(&device);
+        let int2 = wave::int2_hw(&device);
+        let wdt_hw = wave::wdt_hw(&device);
         // Address 0 in the hardware tables means "no such peripheral register";
         // it must never match a real I/O access (I/O 0x00 is a live register on
         // many parts, e.g. PINA on the reduced-core tinys).
@@ -236,7 +263,7 @@ impl AvrVm {
         let ext_prev = vec![1u8; ext_irqs.len()]; // assume inputs idle-high (pull-ups)
         let pc_ints = hw::pc_ints(&device);
         let pcint_prev = vec![0u8; pc_ints.len()];
-        Self {
+        let mut vm = Self {
             r: [0; 32],
             pc: 0,
             sp: (sram_start + sram_bytes - 1) as u16,
@@ -284,6 +311,7 @@ impl AvrVm {
             watch_pins: HashSet::new(),
             twi_expect_addr: false,
             twi_twdr_written: false,
+            twi_bus_owned: false,
             uart_data_io,
             uart_status_io,
             spi_data_io,
@@ -298,7 +326,20 @@ impl AvrVm {
             ext_prev,
             pc_ints,
             pcint_prev,
-        }
+            wave_hw,
+            wave: vec![wave::WaveState { icp_prev: 1, t_prev: 1, ..Default::default() }; wave_n],
+            acomp,
+            aco_prev: 0,
+            ain: [0; 2],
+            int2,
+            int2_prev: 1,
+            wdt_hw,
+            wdt: wave::WdtState::default(),
+            cpu_hz: 8_000_000,
+            watchdog_resets: 0,
+        };
+        vm.twi_reset_status();
+        vm
     }
 
     /// Queue bytes for the USART receiver (host -> MCU).
@@ -439,10 +480,25 @@ impl AvrVm {
         }
     }
 
-    /// Decode a classic-AVR TWCR write into a TWI bus action. The std master
-    /// only polls TWINT (faked always-ready in `read_data`), never the TWSR
-    /// status codes, so reproducing the START/address/data/read *sequence* is
-    /// enough to drive a device model.
+    /// Set the TWSR status bits (7:3) of a classic TWI, keeping the prescaler
+    /// bits (1:0). TWSR sits two I/O addresses below TWDR on every classic part
+    /// (TWBR, TWSR, TWAR, TWDR).
+    fn twi_status(&mut self, code: u8) {
+        if let Some(data) = self.twi_data_io {
+            if data >= 2 {
+                let twsr = data - 2;
+                let v = (self.io_read_raw(twsr) & 0x07) | (code & 0xF8);
+                self.io_write_raw(twsr, v);
+            }
+        }
+    }
+
+    /// Decode a classic-AVR TWCR write into a TWI bus action and the TWSR
+    /// status code the hardware reports for it (master transmitter/receiver
+    /// codes from the datasheet): 0x08 START, 0x10 repeated START, 0x18/0x20
+    /// SLA+W ACK/NACK, 0x28/0x30 data ACK/NACK, 0x40/0x48 SLA+R ACK/NACK,
+    /// 0x50/0x58 data received with ACK/NACK, 0xF8 after STOP. ACK/NACK come
+    /// from the attached device model; with no model every address is NACKed.
     fn handle_twcr_write(&mut self, v: u8) {
         const TWEA: u8 = 0x40; // ACK enable (more bytes to read)
         const TWSTA: u8 = 0x20; // START
@@ -456,6 +512,8 @@ impl AvrVm {
             if let Some(r) = self.responder.as_mut() {
                 r.i2c_start();
             }
+            self.twi_status(if self.twi_bus_owned { 0x10 } else { 0x08 });
+            self.twi_bus_owned = true;
             self.twi_expect_addr = true;
             self.twi_twdr_written = false;
         } else if v & TWSTO != 0 {
@@ -465,6 +523,8 @@ impl AvrVm {
             if let Some(r) = self.responder.as_mut() {
                 r.i2c_stop();
             }
+            self.twi_status(0xF8);
+            self.twi_bus_owned = false;
             self.twi_twdr_written = false;
         } else if self.twi_twdr_written {
             // Transmit the staged TWDR byte: the first after START is the
@@ -475,12 +535,23 @@ impl AvrVm {
             }
             if self.twi_expect_addr {
                 let read = byte & 1 != 0;
-                if let Some(r) = self.responder.as_mut() {
-                    r.i2c_address(byte >> 1, read);
-                }
+                let ack = match self.responder.as_mut() {
+                    Some(r) => r.i2c_address(byte >> 1, read),
+                    None => false,
+                };
+                self.twi_status(match (read, ack) {
+                    (false, true) => 0x18,
+                    (false, false) => 0x20,
+                    (true, true) => 0x40,
+                    (true, false) => 0x48,
+                });
                 self.twi_expect_addr = false;
-            } else if let Some(r) = self.responder.as_mut() {
-                r.i2c_write(byte);
+            } else {
+                let ack = match self.responder.as_mut() {
+                    Some(r) => r.i2c_write(byte),
+                    None => false,
+                };
+                self.twi_status(if ack { 0x28 } else { 0x30 });
             }
             self.twi_twdr_written = false;
         } else {
@@ -493,6 +564,7 @@ impl AvrVm {
             if let Some(a) = self.twi_data_io {
                 self.io_write_raw(a, b);
             }
+            self.twi_status(if last { 0x58 } else { 0x50 });
             if cap {
                 self.io_events.push(IoEvent { periph: IoPeripheral::Twi, kind: IoKind::Data, write: false, byte: b });
             }
@@ -748,6 +820,9 @@ impl AvrVm {
 
         let old = self.io_read_raw(io_addr);
         self.io_write_raw(io_addr, v);
+        if !self.wave_hw.is_empty() {
+            self.wave_io_write(io_addr, old, v);
+        }
 
         if let Some(ee) = ee {
             if !ee.is_modern && io_addr == ee.ctrl {
@@ -779,8 +854,14 @@ impl AvrVm {
 
         // Serial-peripheral handling: capture traffic for the host monitor
         // and route it through the attached device model (if any). Both are
-        // cheap address comparisons; skipped entirely on a plain run.
-        if self.capture_io || self.responder.is_some() {
+        // cheap address comparisons; skipped on a plain run, except for the
+        // TWI registers, whose status codes (TWSR) are modelled even with no
+        // device attached (every address is then NACKed).
+        if self.capture_io
+            || self.responder.is_some()
+            || Some(io_addr) == self.twi_ctrl_io
+            || Some(io_addr) == self.twi_data_io
+        {
             self.handle_serial_write(io_addr, v);
         }
 
@@ -878,6 +959,12 @@ impl AvrVm {
         let consumed = self.cycles.saturating_sub(start_cycles);
         self.advance_eeprom_timers(consumed);
         self.tick_timers(consumed as u32);
+        if !self.wave_hw.is_empty() {
+            self.tick_wave(consumed as u32);
+            self.tick_acomp();
+            self.tick_int2();
+            self.tick_wdt(consumed);
+        }
         self.tick_ext_irqs();
         self.tick_pcint();
         self.service_interrupts();
@@ -914,6 +1001,23 @@ impl AvrVm {
         self.timer_accs = [0; 4];
         self.irq_pending = [false; 256];
         self.irq_inhibit = false;
+        self.twi_expect_addr = false;
+        self.twi_twdr_written = false;
+        self.twi_bus_owned = false;
+        self.twi_reset_status();
+        for w in self.wave.iter_mut() {
+            *w = wave::WaveState { icp_prev: 1, t_prev: 1, ..Default::default() };
+        }
+        self.aco_prev = 0;
+        self.int2_prev = 1;
+        self.wdt = wave::WdtState::default();
+    }
+
+    /// Classic TWI parts read TWSR = 0xF8 ("no relevant state") out of reset.
+    fn twi_reset_status(&mut self) {
+        if !matches!(self.core, AvrCoreClass::XT | AvrCoreClass::XM) {
+            self.twi_status(0xF8);
+        }
     }
 
     fn io_read_raw(&self, io_addr: u32) -> u8 {
@@ -1224,6 +1328,9 @@ impl AvrVm {
         // Non-timer (peripheral) interrupt sources, gated by their enable bit and
         // the matching completion flag — driven by events the VM already models.
         self.service_periph_interrupts();
+        if !self.wave_hw.is_empty() {
+            self.service_wave_interrupts();
+        }
 
         if !self.get_flag(7) {
             self.irq_inhibit = false;
@@ -1241,6 +1348,9 @@ impl AvrVm {
         self.irq_pending[vec] = false;
         self.set_flag(7, false);
 
+        if !self.wave_hw.is_empty() {
+            self.ack_wave_interrupt(vec);
+        }
         // Entering a timer ISR clears its flag in hardware.
         for i in 0..self.timers.len() {
             let t = self.timers[i];
@@ -1586,5 +1696,74 @@ mod tests {
         
         assert_eq!(c.read_data(0x85), 0xAB);
         assert_eq!(c.read_data(0x84), 0xCD);
+    }
+
+    /// One device at 0x50 that ACKs its address and every data byte.
+    struct AckAt50;
+    impl BusResponder for AckAt50 {
+        fn i2c_address(&mut self, addr: u8, _read: bool) -> bool {
+            addr == 0x50
+        }
+        fn i2c_write(&mut self, _byte: u8) -> bool {
+            true
+        }
+        fn i2c_read(&mut self, _last: bool) -> u8 {
+            0x5A
+        }
+    }
+
+    // ATmega328p classic TWI: TWSR 0xB9, TWDR 0xBB, TWCR 0xBC (data space).
+    const TWSR: u32 = 0xB9;
+    const TWDR: u32 = 0xBB;
+    const TWCR: u32 = 0xBC;
+
+    fn twsr(vm: &mut AvrVm) -> u8 {
+        vm.read_data(TWSR) & 0xF8
+    }
+
+    fn send(vm: &mut AvrVm, byte: u8) -> u8 {
+        vm.write_data(TWDR, byte);
+        vm.write_data(TWCR, 0x84);
+        twsr(vm)
+    }
+
+    #[test]
+    fn twsr_reports_master_status_codes() {
+        let mut vm = atmega328p();
+        assert_eq!(twsr(&mut vm), 0xF8, "reset value");
+        vm.responder = Some(Box::new(AckAt50));
+        vm.write_data(TWSR, 0x01); // prescaler bits survive status updates
+        vm.write_data(TWCR, 0xA4);
+        assert_eq!(twsr(&mut vm), 0x08, "START");
+        assert_eq!(send(&mut vm, 0xA0), 0x18, "SLA+W ACK");
+        assert_eq!(send(&mut vm, 0x12), 0x28, "data ACK");
+        vm.write_data(TWCR, 0xA4);
+        assert_eq!(twsr(&mut vm), 0x10, "repeated START");
+        assert_eq!(send(&mut vm, 0xA1), 0x40, "SLA+R ACK");
+        vm.write_data(TWCR, 0xC4);
+        assert_eq!(twsr(&mut vm), 0x50, "data received, ACK returned");
+        vm.write_data(TWCR, 0x84);
+        assert_eq!(twsr(&mut vm), 0x58, "data received, NACK returned");
+        assert_eq!(vm.read_data(TWDR), 0x5A);
+        vm.write_data(TWCR, 0x94);
+        assert_eq!(twsr(&mut vm), 0xF8, "after STOP");
+        assert_eq!(vm.read_data(TWSR) & 0x03, 0x01, "prescaler kept");
+        vm.write_data(TWCR, 0xA4);
+        assert_eq!(twsr(&mut vm), 0x08, "START after STOP is not repeated");
+    }
+
+    #[test]
+    fn twsr_reports_nack_for_absent_devices() {
+        let mut vm = atmega328p();
+        vm.responder = Some(Box::new(AckAt50));
+        vm.write_data(TWCR, 0xA4);
+        assert_eq!(send(&mut vm, 0x90), 0x20, "SLA+W NACK");
+        vm.write_data(TWCR, 0xA4);
+        assert_eq!(send(&mut vm, 0x91), 0x48, "SLA+R NACK");
+        vm.write_data(TWCR, 0x94);
+        // No device model attached at all: every address is NACKed.
+        vm.responder = None;
+        vm.write_data(TWCR, 0xA4);
+        assert_eq!(send(&mut vm, 0xA0), 0x20);
     }
 }
