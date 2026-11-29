@@ -739,7 +739,7 @@ impl AvrVm {
             if self.eeprom_write_cycles_left > 0
                 && (io_addr == ee.ctrl
                     || io_addr == ee.addr_l
-                    || io_addr == ee.addr_h
+                    || (ee.addr_h != 0 && io_addr == ee.addr_h)
                     || io_addr == ee.data)
             {
                 return;
@@ -937,7 +937,10 @@ impl AvrVm {
     }
 
     fn eeprom_address(&self, ee: hw::EepromHw) -> u32 {
-        self.io_read_raw(ee.addr_l) as u32 | (((self.io_read_raw(ee.addr_h) & 0x0F) as u32) << 8)
+        // Parts with 256 bytes of EEPROM or less have no EEARH: the table
+        // gives 0 for it, which is not I/O register 0.
+        let hi = if ee.addr_h != 0 { self.io_read_raw(ee.addr_h) & 0x0F } else { 0 };
+        self.io_read_raw(ee.addr_l) as u32 | ((hi as u32) << 8)
     }
 
     fn eeprom_handle_eecr_write(&mut self, old_eecr: u8, new_eecr: u8, ee: hw::EepromHw) {
@@ -1417,6 +1420,27 @@ mod tests {
         let vm = AvrVm::new("atmega328p".to_string(), AvrCoreClass::EP, 32768, 2048, 1024, 0x100);
         assert!(vm.flash.iter().all(|&b| b == 0xFF));
         assert!(vm.eeprom.iter().all(|&b| b == 0xFF));
+    }
+
+    #[test]
+    fn eeprom_without_eearh_ignores_io_register_zero() {
+        // ATtiny13A: 64 bytes of EEPROM, EEARL only. I/O register 0 is not
+        // part of the address, and writes to it go through during a write.
+        let mut c = AvrVm::new("attiny13a".to_string(), AvrCoreClass::E, 1024, 64, 64, 0x60);
+        c.eeprom[0x05] = 0x5A;
+        c.write_data(0x20, 0x37); // I/O register 0
+        c.write_data(0x3E, 0x05); // EEARL
+        c.write_data(0x3C, 0x01); // EECR.EERE
+        assert_eq!(c.read_data(0x3D), 0x5A); // EEDR
+
+        c.write_data(0x3D, 0xC3); // EEDR
+        c.write_data(0x3C, 0x04); // EEMPE
+        c.write_data(0x3C, 0x06); // EEMPE | EEPE
+        c.write_data(0x20, 0x11); // during the write
+        assert_eq!(c.read_data(0x20), 0x11);
+        c.advance_eeprom_timers(1000);
+        assert_eq!(c.read_data(0x3C) & 0x02, 0);
+        assert_eq!(c.eeprom[0x05], 0xC3);
     }
 
     #[test]
