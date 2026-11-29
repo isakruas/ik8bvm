@@ -77,6 +77,18 @@ fn addr_with_ramp(ramp: u8, ptr: u16) -> u32 {
     ((ramp as u32) << 16) | ptr as u32
 }
 
+/// The RAMP byte that extends a data pointer: only XMEGA concatenates
+/// RAMPX/RAMPY/RAMPZ/RAMPD with data pointers; on classic and AVRxt parts
+/// RAMPZ only extends the program-memory pointer of ELPM/SPM, and data
+/// accesses use the 16-bit pointer alone.
+fn data_ramp(c: &AvrVm, ramp: u8) -> u8 {
+    if c.core == AvrCoreClass::XM {
+        ramp
+    } else {
+        0
+    }
+}
+
 fn push8(c: &mut AvrVm, val: u8) {
     c.write_data(c.sp as u32, val);
     c.sp = c.sp.wrapping_sub(1);
@@ -87,20 +99,38 @@ fn pop8(c: &mut AvrVm) -> u8 {
     c.read_data(c.sp as u32)
 }
 
-// AVR return-address byte order (per the AVR Instruction Set Manual, CALL/RET):
-// the stack grows downward and PUSH post-decrements SP, so pushing the low byte
-// first lands the HIGH byte at the LOWER address. RET reads the high byte from
-// that lower address. Hand-built stack frames (the kernel's @ctx_bootstrap /
-// @swtch) rely on exactly this layout, so the VM must match the silicon.
-fn push16(c: &mut AvrVm, val: u16) {
-    push8(c, (val & 0xFF) as u8);
-    push8(c, (val >> 8) as u8);
+/// Pushes a return address (a program-memory WORD address). Parts with more
+/// than 128 KB of flash have a 22-bit PC and push three bytes; all others push
+/// two. Per the AVR Instruction Set Manual (CALL/RET) the stack grows downward
+/// and PUSH post-decrements SP, so pushing the low byte first lands the most
+/// significant byte at the LOWEST address, where RET/RETI read it first.
+/// Hand-built stack frames (the kernel's @ctx_bootstrap / @swtch) rely on
+/// exactly this layout, so the VM must match the silicon.
+fn push_ret(c: &mut AvrVm, word: u32) {
+    push8(c, (word & 0xFF) as u8);
+    push8(c, ((word >> 8) & 0xFF) as u8);
+    if c.pc22() {
+        push8(c, ((word >> 16) & 0x3F) as u8);
+    }
 }
 
-fn pop16(c: &mut AvrVm) -> u16 {
-    let hi = pop8(c) as u16;
-    let lo = pop8(c) as u16;
-    (hi << 8) | lo
+fn pop_ret(c: &mut AvrVm) -> u32 {
+    let mut w: u32 = 0;
+    if c.pc22() {
+        w = (pop8(c) as u32 & 0x3F) << 16;
+    }
+    let hi = pop8(c) as u32;
+    let lo = pop8(c) as u32;
+    w | (hi << 8) | lo
+}
+
+/// One extra cycle for the third return-address byte on 22-bit-PC parts.
+fn pc22_extra(c: &AvrVm) -> u64 {
+    if c.pc22() {
+        1
+    } else {
+        0
+    }
 }
 
 fn is_2_word_instruction(op: u16) -> bool {
@@ -226,15 +256,36 @@ fn gate_opcode(c: &mut AvrVm, op: u16, pc: u32) -> bool {
     bad
 }
 
-fn exec_ld_st_ptr(c: &mut AvrVm, op: u16, ptr_lo: usize, ramp: u8, is_store: bool, mode: u8) {
+/// The RAMP register (`which`: 1 = X, 2 = Y, 3 = Z) of a data pointer.
+fn ramp_of(c: &AvrVm, which: u8) -> u8 {
+    data_ramp(c, match which {
+        1 => c.rampx,
+        2 => c.rampy,
+        _ => c.rampz,
+    })
+}
+
+fn set_ramp_of(c: &mut AvrVm, which: u8, v: u8) {
+    if c.core == AvrCoreClass::XM {
+        match which {
+            1 => c.rampx = v,
+            2 => c.rampy = v,
+            _ => c.rampz = v,
+        }
+    }
+}
+
+fn exec_ld_st_ptr(c: &mut AvrVm, op: u16, ptr_lo: usize, which: u8, is_store: bool, mode: u8) {
     let d = reg_d5(op);
-    let mut ptr = pair(c, ptr_lo);
+    // On XMEGA the pointer is RAMPx:ptr and increments/decrements carry into RAMPx.
+    let mut addr = addr_with_ramp(ramp_of(c, which), pair(c, ptr_lo));
     if mode == 2 {
-        ptr = ptr.wrapping_sub(1);
-        set_pair(c, ptr_lo, ptr);
+        addr = addr.wrapping_sub(1) & 0x00FF_FFFF;
+        set_pair(c, ptr_lo, addr as u16);
+        set_ramp_of(c, which, (addr >> 16) as u8);
+        addr = addr_with_ramp(ramp_of(c, which), addr as u16);
     }
 
-    let addr = addr_with_ramp(ramp, ptr);
     if is_store {
         c.write_data(addr, c.r[d]);
     } else {
@@ -242,7 +293,9 @@ fn exec_ld_st_ptr(c: &mut AvrVm, op: u16, ptr_lo: usize, ramp: u8, is_store: boo
     }
 
     if mode == 1 {
-        set_pair(c, ptr_lo, ptr.wrapping_add(1));
+        let next = addr.wrapping_add(1) & 0x00FF_FFFF;
+        set_pair(c, ptr_lo, next as u16);
+        set_ramp_of(c, which, (next >> 16) as u8);
     }
     c.cycles += ld_st_cyc(c, is_store, mode);
 }
@@ -251,8 +304,12 @@ fn exec_ldd_std(c: &mut AvrVm, op: u16, use_y: bool, is_store: bool) {
     let d = reg_d5(op);
     let q = imm_q(op);
     let ptr_lo = if use_y { 28 } else { 30 };
-    let ramp = if use_y { c.rampy } else { c.rampz };
-    let addr = addr_with_ramp(ramp, pair(c, ptr_lo).wrapping_add(q));
+    let addr = if c.core == AvrCoreClass::XM {
+        let ramp = if use_y { c.rampy } else { c.rampz };
+        (addr_with_ramp(ramp, pair(c, ptr_lo)) + q as u32) & 0x00FF_FFFF
+    } else {
+        pair(c, ptr_lo).wrapping_add(q) as u32
+    };
     if is_store {
         c.write_data(addr, c.r[d]);
         c.cycles += cyc(c, 2, 2, 1, 0);
@@ -623,14 +680,14 @@ pub fn step(c: &mut AvrVm) {
         }
         0x9000 => {
             if (op & 0xFE0F) == 0x9000 {
-                // LDS
-                let addr = c.flash_word(c.pc) as u32;
+                // LDS (extended by RAMPD on XMEGA)
+                let addr = addr_with_ramp(data_ramp(c, c.rampd), c.flash_word(c.pc));
                 c.pc += 2;
                 c.r[d] = c.read_data(addr);
                 c.cycles += cyc(c, 2, 3, 3, 2);
             } else if (op & 0xFE0F) == 0x9200 {
-                // STS
-                let addr = c.flash_word(c.pc) as u32;
+                // STS (extended by RAMPD on XMEGA)
+                let addr = addr_with_ramp(data_ramp(c, c.rampd), c.flash_word(c.pc));
                 c.pc += 2;
                 c.write_data(addr, c.r[d]);
                 c.cycles += cyc(c, 2, 2, 2, 1);
@@ -644,17 +701,17 @@ pub fn step(c: &mut AvrVm) {
                     || (op & 0x000F) == 0x02)
             {
                 let is_st = (op & 0x0200) != 0;
-                let (ptr_lo, ramp, mode) = match op & 0x000F {
-                    0x0C => (26, c.rampx, 0), // X
-                    0x0D => (26, c.rampx, 1), // X+
-                    0x0E => (26, c.rampx, 2), // -X
-                    0x09 => (28, c.rampy, 1), // Y+
-                    0x0A => (28, c.rampy, 2), // -Y
-                    0x01 => (30, c.rampz, 1), // Z+
-                    0x02 => (30, c.rampz, 2), // -Z
+                let (ptr_lo, which, mode) = match op & 0x000F {
+                    0x0C => (26, 1, 0), // X
+                    0x0D => (26, 1, 1), // X+
+                    0x0E => (26, 1, 2), // -X
+                    0x09 => (28, 2, 1), // Y+
+                    0x0A => (28, 2, 2), // -Y
+                    0x01 => (30, 3, 1), // Z+
+                    0x02 => (30, 3, 2), // -Z
                     _ => unreachable!(),
                 };
-                exec_ld_st_ptr(c, op, ptr_lo, ramp, is_st, mode);
+                exec_ld_st_ptr(c, op, ptr_lo, which, is_st, mode);
             } else if (op & 0xFE0F) == 0x9004 || (op & 0xFE0F) == 0x9005 {
                 // LPM Rd, Z / Z+
                 let mut addr = (c.r[30] as u16) | ((c.r[31] as u16) << 8);
@@ -705,7 +762,7 @@ pub fn step(c: &mut AvrVm) {
                 c.cycles += cyc(c, 2, 2, 2, 3);
             } else if (op & 0xFE0F) == 0x9204 {
                 // XCH
-                let addr = addr_with_ramp(c.rampz, pair(c, 30));
+                let addr = addr_with_ramp(data_ramp(c, c.rampz), pair(c, 30));
                 let mem = c.read_data(addr);
                 let rd = c.r[d];
                 c.write_data(addr, rd);
@@ -713,7 +770,7 @@ pub fn step(c: &mut AvrVm) {
                 c.cycles += 2;
             } else if (op & 0xFE0F) == 0x9205 {
                 // LAS
-                let addr = addr_with_ramp(c.rampz, pair(c, 30));
+                let addr = addr_with_ramp(data_ramp(c, c.rampz), pair(c, 30));
                 let mem = c.read_data(addr);
                 let rd = c.r[d];
                 c.write_data(addr, mem | rd);
@@ -721,7 +778,7 @@ pub fn step(c: &mut AvrVm) {
                 c.cycles += 2;
             } else if (op & 0xFE0F) == 0x9206 {
                 // LAC
-                let addr = addr_with_ramp(c.rampz, pair(c, 30));
+                let addr = addr_with_ramp(data_ramp(c, c.rampz), pair(c, 30));
                 let mem = c.read_data(addr);
                 let rd = c.r[d];
                 c.write_data(addr, mem & !rd);
@@ -729,7 +786,7 @@ pub fn step(c: &mut AvrVm) {
                 c.cycles += 2;
             } else if (op & 0xFE0F) == 0x9207 {
                 // LAT
-                let addr = addr_with_ramp(c.rampz, pair(c, 30));
+                let addr = addr_with_ramp(data_ramp(c, c.rampz), pair(c, 30));
                 let mem = c.read_data(addr);
                 let rd = c.r[d];
                 c.write_data(addr, mem ^ rd);
@@ -742,6 +799,10 @@ pub fn step(c: &mut AvrVm) {
             } else if (op & 0xFF8F) == 0x9408 {
                 // BSET
                 let s = ((op >> 4) & 0x07) as u8;
+                if s == F_I && !c.get_flag(F_I) {
+                    // SEI: the next instruction runs before any pending interrupt.
+                    c.irq_inhibit = true;
+                }
                 c.set_flag(s, true);
                 c.cycles += 1;
             } else if (op & 0xFF8F) == 0x9488 {
@@ -842,9 +903,9 @@ pub fn step(c: &mut AvrVm) {
                 c.pc += 2;
                 let addr = nxt | (((op & 0x01F0) as u32) << 13) | (((op & 1) as u32) << 16);
                 // The AVR PC counts program-memory WORDS; push the word address.
-                push16(c, (c.pc / 2) as u16);
+                push_ret(c, c.pc / 2);
                 c.pc = addr * 2;
-                c.cycles += cyc(c, 4, 3, 3, 0);
+                c.cycles += cyc(c, 4, 3, 3, 0) + pc22_extra(c);
             } else if op == 0x9409 {
                 // IJMP
                 let z = (c.r[30] as u32) | ((c.r[31] as u32) << 8);
@@ -853,9 +914,9 @@ pub fn step(c: &mut AvrVm) {
             } else if op == 0x9509 {
                 // ICALL
                 let z = (c.r[30] as u32) | ((c.r[31] as u32) << 8);
-                push16(c, (c.pc / 2) as u16);
+                push_ret(c, c.pc / 2);
                 c.pc = z * 2;
-                c.cycles += cyc(c, 3, 2, 2, 3);
+                c.cycles += cyc(c, 3, 2, 2, 3) + pc22_extra(c);
             } else if op == 0x9419 {
                 // EIJMP
                 let z = (c.r[30] as u32) | ((c.r[31] as u32) << 8) | ((c.eind as u32) << 16);
@@ -864,18 +925,20 @@ pub fn step(c: &mut AvrVm) {
             } else if op == 0x9519 {
                 // EICALL
                 let z = (c.r[30] as u32) | ((c.r[31] as u32) << 8) | ((c.eind as u32) << 16);
-                push16(c, (c.pc / 2) as u16);
+                push_ret(c, c.pc / 2);
                 c.pc = z * 2;
                 c.cycles += cyc(c, 4, 3, 3, 0);
             } else if op == 0x9508 {
                 // RET (word address on the stack -> byte PC)
-                c.pc = (pop16(c) as u32) * 2;
-                c.cycles += cyc(c, 4, 4, 4, 6);
+                c.pc = pop_ret(c) * 2;
+                c.cycles += cyc(c, 4, 4, 4, 6) + pc22_extra(c);
             } else if op == 0x9518 {
                 // RETI (word address on the stack -> byte PC)
-                c.pc = (pop16(c) as u32) * 2;
+                c.pc = pop_ret(c) * 2;
                 c.set_flag(F_I, true);
-                c.cycles += cyc(c, 4, 4, 4, 6);
+                // One instruction of the interrupted code runs before the next ISR.
+                c.irq_inhibit = true;
+                c.cycles += cyc(c, 4, 4, 4, 6) + pc22_extra(c);
             } else if op == 0x95A8 {
                 // WDR
                 c.cycles += 1;
@@ -1004,9 +1067,9 @@ pub fn step(c: &mut AvrVm) {
             if k & 0x0800 != 0 {
                 k |= -4096;
             }
-            push16(c, (c.pc / 2) as u16);
+            push_ret(c, c.pc / 2);
             c.pc = add_word_offset(c.pc, k);
-            c.cycles += cyc(c, 3, 2, 2, 3);
+            c.cycles += cyc(c, 3, 2, 2, 3) + pc22_extra(c);
         }
         0xE000 => {
             // LDI

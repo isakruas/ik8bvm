@@ -55,6 +55,30 @@ fn usage(prog: &str) {
     println!("  --irq-every <V:N>      Queue vector V every N instructions");
     println!("  --peek <addr>          Print data memory at <addr> on exit");
     println!("  --peek-len <N>         Number of bytes for --peek (default: 1)");
+    println!("  --eeprom <file.eep>    Preload the EEPROM from an Intel HEX image");
+    println!("  --write-trace          Print every SRAM write (address, value, PC) as it happens");
+    println!("  --state-trace          Print the architectural state after every instruction");
+    println!("                         (PC, SP, SREG, R0-R31, cycles, RAMPZ/EIND and an FNV-1a");
+    println!("                         hash of SRAM), for lock-step comparison with other simulators");
+}
+
+/// One `--state-trace` line: the architectural state after an instruction.
+/// The format is shared with tools/ikfuzz/simtrace.c (simavr), so two traces
+/// can be compared line by line.
+fn state_line(vm: &AvrVm) -> String {
+    let mut h: u32 = 0x811C_9DC5;
+    for &b in &vm.sram {
+        h ^= b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    let mut r = String::with_capacity(64);
+    for b in vm.r.iter() {
+        r.push_str(&format!("{:02X}", b));
+    }
+    format!(
+        "pc={:06X} sp={:04X} sreg={:02X} rampz={:02X} eind={:02X} cyc={} r={} ram={:08X}",
+        vm.pc, vm.sp, vm.sreg, vm.rampz, vm.eind, vm.cycles, r, h
+    )
 }
 
 /// Consumes the value following an option flag, erroring out if it is missing.
@@ -161,12 +185,15 @@ fn main() {
     let prog = &args[0];
 
     let mut trace = false;
+    let mut state_trace = false;
+    let mut write_trace = false;
     let mut dump = false;
     let mut max_instr: u64 = 0;
     let mut mmcu: Option<String> = None;
     let mut hexfile: Option<String> = None;
     let mut peek_addr: Option<u32> = None;
     let mut peek_len: u32 = 1;
+    let mut eeprom_file: Option<String> = None;
     let mut startup_irqs = Vec::new();
     let mut irq_at_events: Vec<IrqAtEvent> = Vec::new();
     let mut irq_every_events: Vec<IrqEveryEvent> = Vec::new();
@@ -196,11 +223,14 @@ fn main() {
         let arg = args[i].clone();
         match arg.as_str() {
             "--trace" | "-t" => trace = true,
+            "--state-trace" => state_trace = true,
+            "--write-trace" => write_trace = true,
             "--dump" | "-d" => dump = true,
             "--limit" | "-n" => max_instr = parse_u64(&take_value(&args, &mut i, "--limit", prog)).unwrap_or(0),
             "--mcu" => mmcu = Some(take_value(&args, &mut i, "--mcu", prog)),
             "--peek" => peek_addr = parse_u64(&take_value(&args, &mut i, "--peek", prog)).map(|v| v as u32),
             "--peek-len" => peek_len = parse_u64(&take_value(&args, &mut i, "--peek-len", prog)).unwrap_or(1) as u32,
+            "--eeprom" => eeprom_file = Some(take_value(&args, &mut i, "--eeprom", prog)),
             "--irq" => {
                 let v = take_value(&args, &mut i, "--irq", prog);
                 match parse_irq_vec(&v) {
@@ -277,11 +307,18 @@ fn main() {
         eprintln!("Failed to load hex file: {}", e);
         process::exit(1);
     }
+    if let Some(eep) = &eeprom_file {
+        if let Err(e) = ik8bvm::hw::load_eeprom_hex(&mut vm, eep) {
+            eprintln!("Failed to load EEPROM image: {}", e);
+            process::exit(1);
+        }
+    }
 
     for vec in startup_irqs {
         vm.raise_interrupt(vec);
     }
 
+    vm.log_sram_writes = write_trace;
     let mut executed: u64 = 0;
     while vm.running {
         for event in &mut irq_at_events {
@@ -297,8 +334,17 @@ fn main() {
             }
         }
 
+        let pc_before = vm.pc;
         vm.step();
         executed += 1;
+        if write_trace {
+            for (a, v) in vm.sram_writes.drain(..) {
+                println!("W {:04X}={:02X} pc={:06X}", a, v, pc_before);
+            }
+        }
+        if state_trace && vm.running {
+            println!("{}", state_line(&vm));
+        }
         if max_instr > 0 && executed >= max_instr {
             break;
         }

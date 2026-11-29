@@ -2644,7 +2644,9 @@ pub fn pc_ints(device: &str) -> Vec<PcIntGroup> {
     }
 }
 
-pub fn load_hex(vm: &mut AvrVm, file_path: &str) -> io::Result<()> {
+/// Reads an Intel HEX file into (byte address, value) pairs.
+pub fn read_ihex(file_path: &str) -> io::Result<Vec<(u32, u8)>> {
+    let mut out: Vec<(u32, u8)> = Vec::new();
     let file = File::open(file_path)?;
     let reader = BufReader::new(file);
 
@@ -2683,10 +2685,8 @@ pub fn load_hex(vm: &mut AvrVm, file_path: &str) -> io::Result<()> {
         match record_type {
             0x00 => { // Data
                 let full_addr = ext_addr + addr;
-                for i in 0..count {
-                    if ((full_addr + i as u32) as usize) < vm.flash.len() {
-                        vm.flash[(full_addr + i as u32) as usize] = bytes[4 + i];
-                    }
+                for i in 0..count.min(bytes.len().saturating_sub(5)) {
+                    out.push((full_addr + i as u32, bytes[4 + i]));
                 }
             }
             0x01 => break, // EOF
@@ -2701,6 +2701,32 @@ pub fn load_hex(vm: &mut AvrVm, file_path: &str) -> io::Result<()> {
                 }
             }
             _ => {}
+        }
+    }
+    Ok(out)
+}
+
+/// Loads an Intel HEX program image into flash.
+pub fn load_hex(vm: &mut AvrVm, file_path: &str) -> io::Result<()> {
+    for (a, b) in read_ihex(file_path)? {
+        if (a as usize) < vm.flash.len() {
+            vm.flash[a as usize] = b;
+        }
+    }
+    Ok(())
+}
+
+/// Loads an Intel HEX EEPROM image (an `.eep` file, addresses counted from
+/// EEPROM byte 0) into the EEPROM. Bytes it does not mention stay erased.
+pub fn load_eeprom_hex(vm: &mut AvrVm, file_path: &str) -> io::Result<()> {
+    for (a, b) in read_ihex(file_path)? {
+        if (a as usize) < vm.eeprom.len() {
+            vm.eeprom[a as usize] = b;
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("EEPROM image byte 0x{:X} is beyond the {}-byte EEPROM", a, vm.eeprom.len()),
+            ));
         }
     }
     Ok(())

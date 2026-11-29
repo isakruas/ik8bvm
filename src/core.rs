@@ -147,10 +147,18 @@ pub struct AvrVm {
     /// Timer/counter descriptors for the active device (empty = none modelled).
     pub timers: Vec<hw::TimerHw>,
     pub irq_pending: [bool; 256],
+    /// Set by `SEI` and `RETI`: the AVR always executes one more instruction
+    /// before it serves a pending interrupt.
+    pub irq_inhibit: bool,
 
     /// When set, writes to the UART/SPI/TWI data registers are recorded into
     /// `io_events`. Off by default so normal runs pay nothing.
     pub capture_io: bool,
+    /// When set, every SRAM write is recorded into `sram_writes` as
+    /// (data address, value), for debugging miscompilations by diffing the
+    /// store sequences of two builds. Off by default.
+    pub log_sram_writes: bool,
+    pub sram_writes: Vec<(u32, u8)>,
     /// Captured serial-peripheral data-register writes, drained by the host.
     pub io_events: Vec<IoEvent>,
     /// Byte the SPI peripheral returns to the master: latched into the SPI data
@@ -238,9 +246,9 @@ impl AvrVm {
             rampz: 0,
             rampd: 0,
             eind: 0,
-            flash: vec![0; flash_bytes as usize],
+            flash: vec![0xFF; flash_bytes as usize],
             sram: vec![0; sram_bytes as usize],
-            eeprom: vec![0; eeprom_bytes.max(1) as usize],
+            eeprom: vec![0xFF; eeprom_bytes.max(1) as usize],
             io: vec![0; io_bytes as usize],
             lowio: [0; 64],
             device,
@@ -264,7 +272,10 @@ impl AvrVm {
             timer_accs: [0; 4],
             timers,
             irq_pending: [false; 256],
+            irq_inhibit: false,
             capture_io: false,
+            log_sram_writes: false,
+            sram_writes: Vec::new(),
             io_events: Vec::new(),
             spi_miso: 0xFF,
             uart_rx: VecDeque::new(),
@@ -523,6 +534,51 @@ impl AvrVm {
         }
     }
 
+    /// Data-space address of a RAMP/EIND register this part implements.
+    /// Classic parts: RAMPZ at 0x5B with more than 64 KB of flash and EIND at
+    /// 0x5C with more than 128 KB. AVRxt: the same rule at 0x3B/0x3C. XMEGA:
+    /// RAMPD/RAMPX/RAMPY/RAMPZ/EIND at 0x38-0x3C (they also extend data
+    /// pointers past 64 KB).
+    fn ramp_index(&self, addr: u32) -> Option<u8> {
+        let base = match self.core {
+            AvrCoreClass::RC => return None,
+            AvrCoreClass::XT | AvrCoreClass::XM => 0x38,
+            _ => 0x58,
+        };
+        let i = addr.checked_sub(base)?;
+        let ok = match (i, self.core) {
+            (0..=2, AvrCoreClass::XM) => true,
+            (3, _) => self.flash_bytes > 64 * 1024,
+            (4, _) => self.flash_bytes > 128 * 1024,
+            _ => false,
+        };
+        if ok {
+            Some(i as u8)
+        } else {
+            None
+        }
+    }
+
+    fn ramp_reg(&self, addr: u32) -> Option<&u8> {
+        Some(match self.ramp_index(addr)? {
+            0 => &self.rampd,
+            1 => &self.rampx,
+            2 => &self.rampy,
+            3 => &self.rampz,
+            _ => &self.eind,
+        })
+    }
+
+    fn ramp_reg_mut(&mut self, addr: u32) -> Option<&mut u8> {
+        Some(match self.ramp_index(addr)? {
+            0 => &mut self.rampd,
+            1 => &mut self.rampx,
+            2 => &mut self.rampy,
+            3 => &mut self.rampz,
+            _ => &mut self.eind,
+        })
+    }
+
     pub fn read_data(&mut self, addr: u32) -> u8 {
         if self.core == AvrCoreClass::RC {
             // AVRrc data space (ATtiny4/5/9/10/20/40): the register file is
@@ -547,6 +603,9 @@ impl AvrVm {
             // 0x00, CPU SPL/SPH/SREG at 0x3D-0x3F. The register file is not
             // memory mapped; peripheral space continues at 0x40 (modelled by
             // the shifted `io` file below).
+            if let Some(r) = self.ramp_reg(addr) {
+                return *r;
+            }
             return match addr {
                 0x3D => (self.sp & 0xFF) as u8,
                 0x3E => (self.sp >> 8) as u8,
@@ -563,6 +622,8 @@ impl AvrVm {
             (self.sp & 0xFF) as u8
         } else if classic && addr == 0x5E {
             (self.sp >> 8) as u8
+        } else if let Some(r) = self.ramp_reg(addr) {
+            *r
         } else if addr < self.sram_start {
             self.read_io(addr - 0x20)
         } else if addr < self.sram_start + self.sram_bytes {
@@ -635,6 +696,10 @@ impl AvrVm {
         }
         if matches!(self.core, AvrCoreClass::XT | AvrCoreClass::XM) && addr < 0x40 {
             // Modern/XMEGA low data space: see `read_data` for the layout.
+            if let Some(r) = self.ramp_reg_mut(addr) {
+                *r = v;
+                return;
+            }
             match addr {
                 0x3D => self.sp = (self.sp & 0xFF00) | (v as u16),
                 0x3E => self.sp = (self.sp & 0x00FF) | ((v as u16) << 8),
@@ -652,10 +717,15 @@ impl AvrVm {
             self.sp = (self.sp & 0xFF00) | (v as u16);
         } else if classic && addr == 0x5E {
             self.sp = (self.sp & 0x00FF) | ((v as u16) << 8);
+        } else if let Some(r) = self.ramp_reg_mut(addr) {
+            *r = v;
         } else if addr < self.sram_start {
             self.write_io(addr - 0x20, v, addr);
         } else if addr < self.sram_start + self.sram_bytes {
             self.sram[(addr - self.sram_start) as usize] = v;
+            if self.log_sram_writes {
+                self.sram_writes.push((addr, v));
+            }
         }
     }
 
@@ -669,7 +739,7 @@ impl AvrVm {
             if self.eeprom_write_cycles_left > 0
                 && (io_addr == ee.ctrl
                     || io_addr == ee.addr_l
-                    || io_addr == ee.addr_h
+                    || (ee.addr_h != 0 && io_addr == ee.addr_h)
                     || io_addr == ee.data)
             {
                 return;
@@ -843,6 +913,7 @@ impl AvrVm {
         self.eeprom_write_val = 0;
         self.timer_accs = [0; 4];
         self.irq_pending = [false; 256];
+        self.irq_inhibit = false;
     }
 
     fn io_read_raw(&self, io_addr: u32) -> u8 {
@@ -866,7 +937,10 @@ impl AvrVm {
     }
 
     fn eeprom_address(&self, ee: hw::EepromHw) -> u32 {
-        self.io_read_raw(ee.addr_l) as u32 | (((self.io_read_raw(ee.addr_h) & 0x0F) as u32) << 8)
+        // Parts with 256 bytes of EEPROM or less have no EEARH: the table
+        // gives 0 for it, which is not I/O register 0.
+        let hi = if ee.addr_h != 0 { self.io_read_raw(ee.addr_h) & 0x0F } else { 0 };
+        self.io_read_raw(ee.addr_l) as u32 | ((hi as u32) << 8)
     }
 
     fn eeprom_handle_eecr_write(&mut self, old_eecr: u8, new_eecr: u8, ee: hw::EepromHw) {
@@ -1152,6 +1226,11 @@ impl AvrVm {
         self.service_periph_interrupts();
 
         if !self.get_flag(7) {
+            self.irq_inhibit = false;
+            return;
+        }
+        if self.irq_inhibit {
+            self.irq_inhibit = false;
             return;
         }
 
@@ -1207,13 +1286,25 @@ impl AvrVm {
 
         // Interrupt entry pushes the return address like CALL: the WORD address
         // (PC counts program-memory words). RETI pops it back and scales to bytes.
-        self.push16((self.pc / 2) as u16);
+        let word = self.pc / 2;
+        self.push8((word & 0xFF) as u8);
+        self.push8(((word >> 8) & 0xFF) as u8);
+        if self.pc22() {
+            self.push8(((word >> 16) & 0x3F) as u8);
+        }
         self.pc = vec as u32 * self.vector_slot_bytes();
         self.cycles += 5;
 
         if self.trace {
             self.trace_line(format!("IRQ vector {} -> PC=0x{:06X}", vec, self.pc));
         }
+    }
+
+    /// Whether the part has a 22-bit program counter (more than 128 KB of
+    /// flash, e.g. ATmega2560 or ATxmega128A1 with its boot section), which
+    /// makes every return address three bytes on the stack.
+    pub fn pc22(&self) -> bool {
+        self.flash_bytes > 128 * 1024
     }
 
     fn vector_slot_bytes(&self) -> u32 {
@@ -1233,12 +1324,6 @@ impl AvrVm {
         self.sp = self.sp.wrapping_sub(1);
     }
 
-    fn push16(&mut self, v: u16) {
-        // AVR order: low byte first, so the HIGH byte lands at the lower address
-        // (matches decode::pop16, which RETI uses to restore the PC).
-        self.push8((v & 0xFF) as u8);
-        self.push8((v >> 8) as u8);
-    }
 }
 
 /// Map a timer clock-select (CS2:0) value to its prescaler divisor, or 0 when
@@ -1268,18 +1353,94 @@ mod tests {
             0x100,
         );
         vm.sp = 0x08FF;
-        vm
+        nop_sled(vm)
     }
 
     fn atmega4809() -> AvrVm {
-        AvrVm::new(
+        nop_sled(AvrVm::new(
             "atmega4809".to_string(),
             AvrCoreClass::XT,
             49152,
             6144,
             5376,
             0x2800,
-        )
+        ))
+    }
+
+    /// Erased flash reads 0xFF; these tests step through a program of NOPs.
+    fn nop_sled(mut vm: AvrVm) -> AvrVm {
+        vm.flash.fill(0);
+        vm
+    }
+
+    fn put_word(vm: &mut AvrVm, byte_addr: usize, w: u16) {
+        vm.flash[byte_addr] = w as u8;
+        vm.flash[byte_addr + 1] = (w >> 8) as u8;
+    }
+
+    #[test]
+    fn one_instruction_runs_after_sei_and_reti_before_a_pending_interrupt() {
+        let mut c = atmega328p();
+        put_word(&mut c, 0x0200, 0x9478); // SEI
+        put_word(&mut c, 0x0202, 0x9503); // INC r16
+        put_word(&mut c, 0x0204, 0x9523); // INC r18
+        put_word(&mut c, 0x0004, 0x9518); // vector 1: RETI
+        c.pc = 0x0200;
+        c.raise_interrupt(1);
+
+        c.step(); // SEI: the pending interrupt must wait one instruction
+        assert_eq!(c.pc, 0x0202);
+        c.step(); // INC r16, then the interrupt is taken
+        assert_eq!(c.r[16], 1);
+        assert_eq!(c.pc, 0x0004);
+
+        c.raise_interrupt(1);
+        c.step(); // RETI back to 0x0204: again one instruction first
+        assert_eq!(c.pc, 0x0204);
+        c.step(); // INC r18, then the second interrupt
+        assert_eq!(c.r[18], 1);
+        assert_eq!(c.pc, 0x0004);
+    }
+
+    #[test]
+    fn eeprom_image_loads_from_intel_hex() {
+        let mut c = atmega328p();
+        let p = std::env::temp_dir().join(format!("ik8bvm-eep-{}.eep", std::process::id()));
+        // Two bytes at EEPROM 0x0010, then EOF.
+        std::fs::write(&p, ":02001000A55AEF\n:00000001FF\n").unwrap();
+        crate::hw::load_eeprom_hex(&mut c, p.to_str().unwrap()).unwrap();
+        std::fs::remove_file(&p).ok();
+        assert_eq!(c.eeprom[0x10], 0xA5);
+        assert_eq!(c.eeprom[0x11], 0x5A);
+        assert_eq!(c.eeprom[0x12], 0xFF);
+    }
+
+    #[test]
+    fn erased_memories_read_as_ones() {
+        let vm = AvrVm::new("atmega328p".to_string(), AvrCoreClass::EP, 32768, 2048, 1024, 0x100);
+        assert!(vm.flash.iter().all(|&b| b == 0xFF));
+        assert!(vm.eeprom.iter().all(|&b| b == 0xFF));
+    }
+
+    #[test]
+    fn eeprom_without_eearh_ignores_io_register_zero() {
+        // ATtiny13A: 64 bytes of EEPROM, EEARL only. I/O register 0 is not
+        // part of the address, and writes to it go through during a write.
+        let mut c = AvrVm::new("attiny13a".to_string(), AvrCoreClass::E, 1024, 64, 64, 0x60);
+        c.eeprom[0x05] = 0x5A;
+        c.write_data(0x20, 0x37); // I/O register 0
+        c.write_data(0x3E, 0x05); // EEARL
+        c.write_data(0x3C, 0x01); // EECR.EERE
+        assert_eq!(c.read_data(0x3D), 0x5A); // EEDR
+
+        c.write_data(0x3D, 0xC3); // EEDR
+        c.write_data(0x3C, 0x04); // EEMPE
+        c.write_data(0x3C, 0x06); // EEMPE | EEPE
+        c.write_data(0x20, 0x11); // during the write
+        assert_eq!(c.read_data(0x20), 0x11);
+        c.advance_eeprom_timers(1000);
+        assert_eq!(c.read_data(0x3C) & 0x02, 0);
+        assert_eq!(c.eeprom[0x05], 0xC3);
     }
 
     #[test]
@@ -1305,7 +1466,7 @@ mod tests {
         c.write_data(0x3F, 0x04); // EEMPE
         c.write_data(0x3F, 0x06); // EEMPE | EEPE
 
-        assert_eq!(c.eeprom[5], 0x00);
+        assert_eq!(c.eeprom[5], 0xFF); // erased
         assert_eq!(c.eeprom_write_cycles_left, 64);
         assert_eq!(c.read_data(0x3F) & 0x04, 0);
 
