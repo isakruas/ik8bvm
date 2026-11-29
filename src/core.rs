@@ -17,6 +17,9 @@ use std::collections::{HashSet, VecDeque};
 use crate::devices::AvrCoreClass;
 use crate::hw;
 
+#[path = "wave.rs"]
+pub mod wave;
+
 // Timer0 register I/O addresses (atmega328p), used by the unit tests below; the
 // runtime timer model takes addresses from `hw::timers` per device.
 #[cfg(test)]
@@ -202,6 +205,22 @@ pub struct AvrVm {
     /// Pin-change interrupt groups and the previous masked snapshot of each.
     pc_ints: Vec<hw::PcIntGroup>,
     pcint_prev: Vec<u8>,
+    /// Full timer models (waveform modes, OC pins, capture, external clock)
+    /// for the parts `wave::wave_hw` lists; their timers are not in `timers`.
+    wave_hw: Vec<wave::WaveHw>,
+    wave: Vec<wave::WaveState>,
+    acomp: Option<wave::AcompHw>,
+    aco_prev: u8,
+    /// Analog comparator inputs AIN0/AIN1 in ADC units (0..1023).
+    pub ain: [u16; 2],
+    int2: Option<wave::Int2Hw>,
+    int2_prev: u8,
+    wdt_hw: Option<wave::WdtHw>,
+    wdt: wave::WdtState,
+    /// CPU clock, used to time the watchdog (its own oscillator). Default 8 MHz.
+    pub cpu_hz: u32,
+    /// Number of watchdog resets since the VM was created.
+    pub watchdog_resets: u32,
 }
 
 impl AvrVm {
@@ -221,7 +240,12 @@ impl AvrVm {
         } else {
             sram_start.saturating_sub(0x20)
         };
-        let timers = hw::timers(&device);
+        let wave_hw: Vec<wave::WaveHw> = wave::wave_hw(&device).to_vec();
+        let timers = if wave_hw.is_empty() { hw::timers(&device) } else { Vec::new() };
+        let wave_n = wave_hw.len();
+        let acomp = wave::acomp_hw(&device);
+        let int2 = wave::int2_hw(&device);
+        let wdt_hw = wave::wdt_hw(&device);
         // Address 0 in the hardware tables means "no such peripheral register";
         // it must never match a real I/O access (I/O 0x00 is a live register on
         // many parts, e.g. PINA on the reduced-core tinys).
@@ -302,6 +326,17 @@ impl AvrVm {
             ext_prev,
             pc_ints,
             pcint_prev,
+            wave_hw,
+            wave: vec![wave::WaveState { icp_prev: 1, t_prev: 1, ..Default::default() }; wave_n],
+            acomp,
+            aco_prev: 0,
+            ain: [0; 2],
+            int2,
+            int2_prev: 1,
+            wdt_hw,
+            wdt: wave::WdtState::default(),
+            cpu_hz: 8_000_000,
+            watchdog_resets: 0,
         };
         vm.twi_reset_status();
         vm
@@ -785,6 +820,9 @@ impl AvrVm {
 
         let old = self.io_read_raw(io_addr);
         self.io_write_raw(io_addr, v);
+        if !self.wave_hw.is_empty() {
+            self.wave_io_write(io_addr, old, v);
+        }
 
         if let Some(ee) = ee {
             if !ee.is_modern && io_addr == ee.ctrl {
@@ -921,6 +959,12 @@ impl AvrVm {
         let consumed = self.cycles.saturating_sub(start_cycles);
         self.advance_eeprom_timers(consumed);
         self.tick_timers(consumed as u32);
+        if !self.wave_hw.is_empty() {
+            self.tick_wave(consumed as u32);
+            self.tick_acomp();
+            self.tick_int2();
+            self.tick_wdt(consumed);
+        }
         self.tick_ext_irqs();
         self.tick_pcint();
         self.service_interrupts();
@@ -961,6 +1005,12 @@ impl AvrVm {
         self.twi_twdr_written = false;
         self.twi_bus_owned = false;
         self.twi_reset_status();
+        for w in self.wave.iter_mut() {
+            *w = wave::WaveState { icp_prev: 1, t_prev: 1, ..Default::default() };
+        }
+        self.aco_prev = 0;
+        self.int2_prev = 1;
+        self.wdt = wave::WdtState::default();
     }
 
     /// Classic TWI parts read TWSR = 0xF8 ("no relevant state") out of reset.
@@ -1278,6 +1328,9 @@ impl AvrVm {
         // Non-timer (peripheral) interrupt sources, gated by their enable bit and
         // the matching completion flag — driven by events the VM already models.
         self.service_periph_interrupts();
+        if !self.wave_hw.is_empty() {
+            self.service_wave_interrupts();
+        }
 
         if !self.get_flag(7) {
             self.irq_inhibit = false;
@@ -1295,6 +1348,9 @@ impl AvrVm {
         self.irq_pending[vec] = false;
         self.set_flag(7, false);
 
+        if !self.wave_hw.is_empty() {
+            self.ack_wave_interrupt(vec);
+        }
         // Entering a timer ISR clears its flag in hardware.
         for i in 0..self.timers.len() {
             let t = self.timers[i];

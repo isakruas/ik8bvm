@@ -22,6 +22,10 @@ number of peripherals: classic and modern EEPROM access; Timer0/Timer1 with
 overflow and output-compare A/B interrupts; the USART-RX, ADC-complete, SPI-STC
 and TWI completion interrupts; external INT0/INT1 and pin-change (PCINT)
 interrupts; and the ready bits of the SPI/TWI/UART status registers (see §3 and §7).
+On the ATmega32 and ATmega328P (`src/wave.rs`) the timers are modelled in full:
+every waveform generation mode with OCR double buffering, the compare outputs
+driving their OC pins, input capture, external clock on T0/T1, plus the analog
+comparator, INT2 (ATmega32) and the watchdog timer.
 Timer/interrupt register addresses, vectors and trigger pins are taken per device
 from the toolchain's own data (std register maps + the Microchip ATDF pinouts).
 The SREG (status-flag) semantics of every ALU instruction are checked against
@@ -33,6 +37,7 @@ the AVR Instruction Set Manual by an exhaustive conformance test (see §8).
 | :--- | :--- |
 | `src/lib.rs` | Library crate root; re-exports `AvrVm`. |
 | `src/core.rs` | `AvrVm` struct, unified memory map, EEPROM, timer and interrupt logic. |
+| `src/wave.rs` | ATmega32/328P timers (PWM modes, OC pins, capture, T pins), analog comparator, INT2, watchdog. |
 | `src/decode.rs` | Instruction decoder and execution engine. |
 | `src/disasm.rs` | Trace disassembler (renders each instruction as text). |
 | `src/devices.rs` | `AvrCoreClass` and the `AVR_DEVICE_TABLE` of device presets. |
@@ -148,6 +153,22 @@ render them; the CLI drains that buffer to stdout for `-t`.
     device, the registers/vectors/bits come from the toolchain's own data and the
     Microchip ATDF files; a self-loop (`RJMP .-2`) with interrupts enabled is
     treated as an idle wait, not a halt.
+  * **Full timers (ATmega32, ATmega328P):** normal, CTC (TOP = OCRnA or ICR1),
+    fast PWM, phase correct and phase-and-frequency correct modes with the
+    datasheet TOP values; OCR buffers update at TOP/BOTTOM as on the part. A
+    connected compare output (COM bits, DDR set) drives its OC pin: the PIN
+    register reads the level and a device watching the port sees it. Input
+    capture latches TCNT1 into ICR1 on the ICP1 edge selected by ICES1 (or on
+    the comparator output with ACIC); CS = 6/7 counts falling/rising edges of
+    the T0/T1 pin. Interrupt flag registers clear when written with one.
+  * **Analog comparator:** ACO compares AIN0 (or the bandgap, ACBG) with AIN1
+    (or the ADC mux channel with ACME while the ADC is off). Hosts set the
+    inputs with `AvrVm::ain_set`. ACI is set on the edge ACIS selects.
+  * **Watchdog:** counts CPU cycles at `AvrVm::cpu_hz` (default 8 MHz) against
+    the WDP timeout; `WDR` restarts it. Clearing WDE (and, on the 328P,
+    changing WDP) needs the four-cycle timed sequence. On timeout the part
+    resets with WDRF set (EEPROM kept), or on the 328P raises the WDT
+    interrupt first when WDIE is set. `AvrVm::watchdog_resets` counts resets.
   * **Extended addressing:** `RAMPX`, `RAMPY`, `RAMPZ` extend the X/Y/Z
     pointers; `RAMPZ` extends `ELPM`; `EIND` extends `EICALL`/`EIJMP`.
 
@@ -252,7 +273,7 @@ Without `-mmcu`, a generic preset is used.
 | :--- | :--- |
 | `NOP` | No operation |
 | `SLEEP` | Accepted; no-op in the VM (no sleep modes) |
-| `WDR` | Watchdog reset; no-op in the VM |
+| `WDR` | Watchdog reset: restarts the watchdog count (modelled on the ATmega32/328P) |
 | `BREAK` | Accepted; no-op in the VM (does not halt) |
 | `DES` | One DES round on R0–R7 with key R8–R15; H selects encrypt/decrypt |
 
@@ -265,20 +286,23 @@ complete microcontroller:
 
 1.  **Partial peripherals.** EEPROM, Timer0/Timer1 (overflow + compare A/B),
     ADC conversion, and the SPI/TWI/UART data paths are modeled, but not every
-    peripheral feature: there is no Timer input-capture / COMPC, no analog
-    comparator, no watchdog timer, and the I/O space outside the modeled
-    registers is a plain byte array.
+    peripheral feature: outside the ATmega32/328P there is no PWM output,
+    input capture, analog comparator or watchdog; on those two the input
+    capture noise canceler delay, asynchronous Timer2 and FOC strobes are not
+    modelled; and the I/O space outside the modeled registers is a plain byte
+    array.
 2.  **Interrupts: peripheral-driven and manual.** `SEI`, `CLI`, and `RETI`
     manage the I flag; delivery is priority-dispatched (lowest vector first).
     The VM auto-raises Timer0/1 overflow & compare-A/B, USART-RX, ADC-complete,
     SPI-STC, TWI, external INT0/INT1 and pin-change (PCINT) interrupts from their
     events; the pending-vector queue (`--irq`, `--irq-at`, `--irq-every`) injects
-    any other vector manually. Not yet auto-raised: INT2–7, UART UDRE/TX-complete,
-    timer input-capture, analog-comparator, EE-/SPM-ready, watchdog.
+    any other vector manually. On the ATmega32/328P, input capture, analog
+    comparator, Timer2, INT2 (ATmega32) and WDT (328P) interrupts are raised
+    too. Not yet auto-raised: INT3–7, UART UDRE/TX-complete, EE-/SPM-ready.
 3.  **`LDS`/`STS` use a 16-bit address.** `RAMPD` is not applied, so extended
     direct addressing only matters on devices with more than 64 KB of data
     space.
-4.  **`SLEEP`, `WDR`, and `BREAK`** advance the PC but have no architectural
+4.  **`SLEEP` and `BREAK`** advance the PC but have no architectural
     side effects. `DES` is fully implemented.
 
 ---

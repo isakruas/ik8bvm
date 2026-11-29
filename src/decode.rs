@@ -941,6 +941,7 @@ pub fn step(c: &mut AvrVm) {
                 c.cycles += cyc(c, 4, 4, 4, 6) + pc22_extra(c);
             } else if op == 0x95A8 {
                 // WDR
+                c.wdt_kick();
                 c.cycles += 1;
             } else if op == 0x9588 {
                 // SLEEP
